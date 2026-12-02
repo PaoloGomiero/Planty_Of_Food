@@ -3,6 +3,11 @@ import "./App.css";
 
 const API_URL = "https://planty-of-food-thz8.onrender.com";
 
+const WELCOME_MESSAGE = {
+  role: "assistant",
+  content:
+    "Hi! I'm Planty. Your personal plant-based recipe assistant. What would you like to cook today?"
+};
 
 function MessageText({ text }) {
   const urlPattern = /(https?:\/\/[^\s<>()]+)/g;
@@ -27,13 +32,12 @@ function MessageText({ text }) {
   );
 }
 
-
 function App() {
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [recipes, setRecipes] = useState([]);
 
-  const [sessionId] = useState(() => {
+  const [sessionId, setSessionId] = useState(() => {
     let id = localStorage.getItem("pof-session-id");
 
     if (!id) {
@@ -44,19 +48,48 @@ function App() {
     return id;
   });
 
-  const [messages, setMessages] = useState([
-    {
-      role: "assistant",
-      content:
-        "Hi! I'm Planty. Your personal plant-based recipe assistant. What would you like to cook today?"
-    }
-  ]);
+  const [messages, setMessages] = useState([WELCOME_MESSAGE]);
 
   const messagesEndRef = useRef(null);
+
+  // Al mount (e quando cambia sessionId) ricarica lo storico dal server,
+  // così ricaricando la pagina la chat non appare vuota.
+  useEffect(() => {
+    localStorage.setItem("pof-session-id", sessionId);
+
+    let cancelled = false;
+
+    fetch(`${API_URL}/api/chat/history/${sessionId}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+
+        const history = Array.isArray(data) ? data : data?.history;
+
+        setMessages(history && history.length > 0 ? history : [WELCOME_MESSAGE]);
+      })
+      .catch(() => {
+        if (!cancelled) setMessages([WELCOME_MESSAGE]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading, recipes]);
+
+  function handleNewChat() {
+    const newId = crypto.randomUUID();
+
+    localStorage.setItem("pof-session-id", newId);
+    setSessionId(newId);
+    setMessages([WELCOME_MESSAGE]);
+    setRecipes([]);
+    setMessage("");
+  }
 
   async function handleSend(event) {
     event.preventDefault();
@@ -121,6 +154,14 @@ function App() {
         <span className="subtitle">
           Your plant-based cooking assistant
         </span>
+        <button
+          type="button"
+          className="new-chat"
+          onClick={handleNewChat}
+          disabled={loading}
+        >
+          New chat
+        </button>
       </header>
 
       <main className="chat-container">
