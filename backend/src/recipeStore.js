@@ -1,4 +1,3 @@
-
 const fs = require("fs");
 const path = require("path");
 
@@ -13,8 +12,11 @@ if (!fs.existsSync(dataFile)) {
   fs.writeFileSync(dataFile, JSON.stringify([], null, 2));
 }
 
+// Cache in memoria: il file viene letto e parsato una volta sola all'avvio.
+let cachedRecipes = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+
 function getStoredRecipes() {
-  return JSON.parse(fs.readFileSync(dataFile, "utf8"));
+  return cachedRecipes;
 }
 
 // Remove HTML tags from Spoonacular descriptions
@@ -43,10 +45,8 @@ Preparation time: ${recipe.readyInMinutes || "Unknown"} minutes
 }
 
 function saveRecipes(newRecipes) {
-  const existingRecipes = getStoredRecipes();
-
   const recipesMap = new Map(
-    existingRecipes.map((recipe) => [recipe.id, recipe])
+    cachedRecipes.map((recipe) => [recipe.id, recipe])
   );
 
   newRecipes.forEach((recipe) => {
@@ -66,6 +66,9 @@ function saveRecipes(newRecipes) {
     dataFile,
     JSON.stringify(updatedRecipes, null, 2)
   );
+
+  // Aggiorna la cache dopo la scrittura, così le ricerche vedono i dati nuovi.
+  cachedRecipes = updatedRecipes;
 
   console.log(
     `[Recipe Store] ${newRecipes.length} recipes processed. Total stored: ${updatedRecipes.length}`

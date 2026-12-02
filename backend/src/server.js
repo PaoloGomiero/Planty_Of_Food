@@ -1,8 +1,8 @@
-
 require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
+const { z } = require("zod");
 
 const {
   getConversation,
@@ -10,7 +10,7 @@ const {
 } = require("./conversationStore");
 
 const { searchVeganRecipes } = require("./spoonacular");
-const { generateReply } = require("./llm");
+const { generateReply, toPublicRecipe } = require("./llm");
 const { searchRecipes } = require("./semanticSearch");
 
 const {
@@ -23,9 +23,25 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+// --- Validazione input (punto 4) ---
+const sessionIdSchema = z.string().uuid();
+
+const chatSchema = z.object({
+  message: z.string().trim().min(1),
+  sessionId: sessionIdSchema
+});
+
+const semanticSearchSchema = z.object({
+  query: z.string().trim().min(1)
+});
+
+const aiTestSchema = z.object({
+  message: z.string().min(1)
+});
+
 // Retrieve conversation history
 app.get("/api/chat/history/:sessionId", (req, res) => {
-  const { sessionId } = req.params;
+  const sessionId = sessionIdSchema.parse(req.params.sessionId);
 
   res.json({
     history: getConversation(sessionId)
@@ -34,56 +50,34 @@ app.get("/api/chat/history/:sessionId", (req, res) => {
 
 // Shared AI assistant handler
 async function handleAssistantChat(req, res) {
-  try {
-    const { message, sessionId } = req.body;
+  const { message, sessionId } = chatSchema.parse(req.body);
 
-    if (!message || !message.trim()) {
-      return res.status(400).json({
-        error: "Message cannot be empty"
-      });
-    }
+  console.log("[Chat] User message:", message);
 
-    if (!sessionId) {
-      return res.status(400).json({
-        error: "Session ID is missing"
-      });
-    }
+  // Retrieve previous conversation messages
+  const history = getConversation(sessionId);
 
-    console.log("[Chat] User message:", message);
+  // Save the new user message
+  saveMessage(sessionId, "user", message);
 
-    // Retrieve previous conversation messages
-    const history = getConversation(sessionId);
+  // Add current message to conversation context
+  history.push({
+    role: "user",
+    content: message
+  });
 
-    // Save the new user message
-    saveMessage(sessionId, "user", message);
+  // Generate response using Groq and RAG function calling
+  const result = await generateReply(message, history);
+  const reply = result.reply || String(result);
 
-    // Add current message to conversation context
-    history.push({
-      role: "user",
-      content: message
-    });
+  // Save assistant response
+  saveMessage(sessionId, "assistant", reply);
 
-    // Generate response using Groq and RAG function calling
-        const result = await generateReply(message, history);
-    const reply = result.reply || String(result);
-
-    // Save assistant response
-    saveMessage(sessionId, "assistant", reply);
-
-    res.json({
-      reply,
-      recipes: result.recipes || [],
-      history: getConversation(sessionId)
-    });
-
-
-  } catch (error) {
-    console.error("[Chat] Error:", error);
-
-    res.status(500).json({
-      error: error.message || "Assistant chat failed"
-    });
-  }
+  res.json({
+    reply,
+    recipes: result.recipes ? result.recipes.map(toPublicRecipe) : [],
+    history: getConversation(sessionId)
+  });
 }
 
 // Both chat endpoints use the same AI assistant
@@ -92,105 +86,53 @@ app.post("/api/assistant-chat", handleAssistantChat);
 
 // Search vegan recipes through Spoonacular and save locally
 app.get("/api/recipes", async (req, res) => {
-  try {
-    const query = (req.query.query || "vegan").trim() || "vegan";
+  const query = (req.query.query || "vegan").trim() || "vegan";
 
-    console.log("Recipe search query:", query);
+  console.log("Recipe search query:", query);
 
-    const recipes = await searchVeganRecipes(query);
-    const storedCount = saveRecipes(recipes);
+  const recipes = await searchVeganRecipes(query);
+  const storedCount = saveRecipes(recipes);
 
-    res.json({
-      count: recipes.length,
-      storedCount,
-      recipes
-    });
-
-  } catch (error) {
-    console.error(
-      "Spoonacular error:",
-      error.response?.data || error.message
-    );
-
-    res.status(500).json({
-      error: "Unable to retrieve recipes"
-    });
-  }
+  res.json({
+    count: recipes.length,
+    storedCount,
+    recipes: recipes.map(toPublicRecipe)
+  });
 });
 
 // Retrieve all locally stored recipes
 app.get("/api/recipes/stored", (req, res) => {
-  try {
-    const recipes = getStoredRecipes();
+  const recipes = getStoredRecipes();
 
-    res.json({
-      count: recipes.length,
-      recipes
-    });
-
-  } catch (error) {
-    console.error("Recipe storage error:", error.message);
-
-    res.status(500).json({
-      error: "Unable to retrieve stored recipes"
-    });
-  }
+  res.json({
+    count: recipes.length,
+    recipes: recipes.map(toPublicRecipe)
+  });
 });
 
 // Test Groq without RAG
 app.post("/api/ai-test", async (req, res) => {
   console.log("[AI TEST] Request received");
 
-  try {
-    const { message } = req.body;
+  const { message } = aiTestSchema.parse(req.body);
 
-    if (!message) {
-      return res.status(400).json({
-        error: "Message is required"
-      });
-    }
+  const result = await generateReply(message);
 
-    const result = await generateReply(message);
-
-    res.json({ reply: result.reply || String(result) });
-
-
-  } catch (error) {
-    console.error("[AI TEST] Error:", error);
-
-    res.status(500).json({
-      error: error.message || "AI test failed"
-    });
-  }
+  res.json({ reply: result.reply || String(result) });
 });
 
 // Semantic recipe search without generative AI
 app.post("/api/semantic-search", async (req, res) => {
-  try {
-    const { query } = req.body;
+  const { query } = semanticSearchSchema.parse(req.body);
 
-    if (!query || !query.trim()) {
-      return res.status(400).json({
-        error: "Search query cannot be empty"
-      });
-    }
+  console.log("[Semantic Search] Query:", query);
 
-    console.log("[Semantic Search] Query:", query);
+  const recipes = await searchRecipes(query);
 
-    const recipes = await searchRecipes(query);
-
-    res.json({
-      count: recipes.length,
-      recipes
-    });
-
-  } catch (error) {
-    console.error("[Semantic Search] Error:", error);
-
-    res.status(500).json({
-      error: error.message || "Semantic search failed"
-    });
-  }
+  res.json({
+    count: recipes.length,
+    recipes: recipes.map(toPublicRecipe)
+  });
 });
 
 // Backend health check
@@ -200,6 +142,27 @@ app.get("/api/health", (req, res) => {
     message: "POF Backend is running 🌱"
   });
 });
+
+// --- Error handler centralizzato (punto 6) ---
+app.use((err, req, res, next) => {
+  const isValidationError =
+    err instanceof z.ZodError ||
+    err?.name === "ZodError" ||
+    err?.name === "$ZodError" ||
+    Array.isArray(err?.issues);
+
+  if (isValidationError) {
+    return res.status(400).json({ error: "Invalid request" });
+  }
+
+  // Il dettaglio resta solo nei log: al client va un messaggio generico.
+  console.error("[Server] Error:", err);
+
+  res.status(500).json({
+    error: "Something went wrong. Please try again later."
+  });
+});
+
 
 const PORT = process.env.PORT || 3000;
 

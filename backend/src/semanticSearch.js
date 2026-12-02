@@ -105,10 +105,12 @@ async function searchRecipes(query) {
       Array.isArray(recipe.embedding) &&
       recipe.embedding.length === queryEmbedding.length
     )
-    .map(recipe => {
+        .map(recipe => {
+      const { embedding, ...rest } = recipe; // l'embedding serve solo per il calcolo
+
       const similarity = cosineSimilarity(
         queryEmbedding,
-        recipe.embedding
+        embedding
       );
 
       const lexicalScore = getLexicalScore(
@@ -119,12 +121,13 @@ async function searchRecipes(query) {
       const score = similarity + lexicalScore * 0.2;
 
       return {
-        ...recipe,
+        ...rest,
         similarity,
         lexicalScore,
         score
       };
     })
+
     .sort((a, b) => b.score - a.score);
 
   if (rankedRecipes.length === 0) return [];

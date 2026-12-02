@@ -22,7 +22,7 @@ CONVERSATION RULES
 - Always communicate in English.
 - Be friendly, natural, concise and helpful.
 - Understand the user's preferences across the whole conversation.
-- Do not search the database for greetings or when the user has given no concrete criterion.
+- Do not search the database for greetings, thanks, or comments about recipes already shown, or when the user has given no concrete criterion. Reply directly in those cases.
 - Ask a follow-up question only when the user has given no concrete criterion at all (no ingredient, dish type, flavour, diet or time limit), considering the whole conversation.
 - Ask at most one clarifying question per request. If the user has already answered or restated their constraints, search instead of asking again.
 
@@ -58,7 +58,7 @@ const tools = [
     function: {
       name: "search_recipes",
       description:
-        "Search the local plant-based recipe database. Call this as soon as the user has mentioned at least one concrete criterion: an ingredient, a dish type, a flavour, a diet or a time limit. Constraints from earlier messages in the conversation still count. Also call it when the user refines or adds constraints to a previous request. Do not call it only for greetings or when the user has given no criterion at all.",
+        "Search the local plant-based recipe database. Call this as soon as the user has mentioned at least one concrete criterion: an ingredient, a dish type, a flavour, a diet or a time limit. Constraints from earlier messages in the conversation still count. Also call it when the user asks for new recipes or refines or adds constraints to a previous request (for example 'gluten free', 'faster', 'with another ingredient'). Do NOT call it for greetings, thanks or comments about recipes already shown (for example 'thanks!', 'hi', 'sounds great'): in those cases answer directly without searching.",
       parameters: {
         type: "object",
         properties: {
@@ -82,7 +82,8 @@ function stripHtml(text) {
   return String(text || "").replace(/<[^>]*>/g, "").trim();
 }
 
-function buildRecipePayload(recipes) {
+// Payload ridotto: è l'unico che finisce nel contesto del modello.
+function buildModelPayload(recipes) {
   return recipes.slice(0, 4).map(recipe => ({
     id: recipe.id,
     title: recipe.title,
@@ -91,6 +92,20 @@ function buildRecipePayload(recipes) {
     readyInMinutes: recipe.readyInMinutes || null,
     sourceUrl: recipe.sourceUrl || ""
   }));
+}
+
+// Payload pubblico: va al frontend. Include image, ma niente embedding,
+// searchText o similarity.
+function toPublicRecipe(recipe) {
+  return {
+    id: recipe.id,
+    title: recipe.title,
+    summary: stripHtml(recipe.summary).slice(0, 150),
+    ingredients: (recipe.ingredients || []).slice(0, 20),
+    readyInMinutes: recipe.readyInMinutes || null,
+    sourceUrl: recipe.sourceUrl || "",
+    image: recipe.image || ""
+  };
 }
 
 async function runToolCall(toolCall) {
@@ -114,25 +129,29 @@ async function runToolCall(toolCall) {
 
   try {
     const recipes = await searchRecipes(query);
-    const results = buildRecipePayload(recipes);
+    const modelRecipes = buildModelPayload(recipes);
+    const publicRecipes = recipes.slice(0, 4).map(toPublicRecipe);
 
-    console.log(`[RAG] Retrieved ${results.length} recipes.`);
+    console.log(`[RAG] Retrieved ${modelRecipes.length} recipes.`);
     console.log(
-      `[RAG] Payload to model: ${JSON.stringify(results).length} characters`
+      `[RAG] Payload to model: ${JSON.stringify(modelRecipes).length} characters`
     );
 
-    return { count: results.length, recipes: results };
+    // forModel va al modello, forClient va al frontend.
+    return {
+      forModel: { count: modelRecipes.length, recipes: modelRecipes },
+      forClient: publicRecipes
+    };
   } catch (error) {
     console.error("[RAG] Search error:", error.message);
-    return { error: "The recipe database search failed." };
+    return { forModel: { error: "The recipe database search failed." }, forClient: [] };
   }
 }
 
 async function generateReply(message, history = []) {
   console.log("[Groq] Starting conversation...");
 
-    let retrievedRecipes = [];
-
+  let retrievedRecipes = [];
 
   const conversationMessages = history
     .filter(
@@ -158,25 +177,19 @@ async function generateReply(message, history = []) {
     });
   }
 
-  // If the last assistant message presented recipes (it contains a link),
-  // the next user message is a follow-up and must trigger a new search.
-  const lastAssistant = [...conversationMessages]
-    .reverse()
-    .find(item => item.role === "assistant");
-  const forceSearch =
-    !!lastAssistant && /https?:\/\//.test(lastAssistant.content);
-
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
     ...conversationMessages
   ];
 
   // First call: the model decides whether to use the RAG tool.
+  // tool_choice resta "auto": la descrizione del tool e il prompt di sistema
+  // spiegano quando cercare e quando rispondere direttamente.
   const firstResponse = await groq.chat.completions.create({
     model: MODEL,
     messages,
     tools,
-    tool_choice: forceSearch ? "required" : "auto",
+    tool_choice: "auto",
     parallel_tool_calls: false,
     temperature: 0.3,
     max_tokens: MAX_TOKENS
@@ -185,14 +198,13 @@ async function generateReply(message, history = []) {
   const assistantMessage = firstResponse.choices[0].message;
   const toolCalls = assistantMessage.tool_calls || [];
 
-    if (toolCalls.length === 0) {
+  if (toolCalls.length === 0) {
     console.log("[Groq] Responded without calling RAG.");
     return {
       reply: assistantMessage.content || FALLBACK_REPLY,
       recipes: []
     };
   }
-
 
   messages.push({
     role: "assistant",
@@ -201,20 +213,19 @@ async function generateReply(message, history = []) {
   });
 
   for (const toolCall of toolCalls) {
-    const result = await runToolCall(toolCall);
-    if (Array.isArray(result.recipes)) {
-      retrievedRecipes = result.recipes;
+    const { forModel, forClient } = await runToolCall(toolCall);
+    if (forClient.length > 0) {
+      retrievedRecipes = forClient;
     }
 
     messages.push({
       role: "tool",
       tool_call_id: toolCall.id,
-      content: JSON.stringify(result)
+      content: JSON.stringify(forModel)
     });
   }
 
- 
-    // Second call: the model writes the answer from the retrieved recipes.
+  // Second call: the model writes the answer from the retrieved recipes.
   // "tools" must be present when tool_choice is "none".
   let reply;
   try {
@@ -231,7 +242,8 @@ async function generateReply(message, history = []) {
     reply = finalResponse.choices[0].message.content || FALLBACK_REPLY;
   } catch (error) {
     console.error("[Groq] Final response error:", error.message);
-    reply = "I found some recipes but couldn't write up the answer. Could you repeat your request?";
+    reply =
+      "I found some recipes but couldn't write up the answer. Could you repeat your request?";
   }
 
   return {
@@ -240,5 +252,4 @@ async function generateReply(message, history = []) {
   };
 }
 
-
-module.exports = { generateReply };
+module.exports = { generateReply, toPublicRecipe };
